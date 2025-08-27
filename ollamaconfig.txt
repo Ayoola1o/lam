@@ -1,0 +1,85 @@
+import { DataAPIClient } from "@datastax/astra-db-ts"
+import { PuppeteerWebBaseLoader } from "@langchain/community/document_loaders/web/puppeteer";
+import { OllamaEmbeddings } from "@langchain/ollama"; // Replaced with LangChain's Ollama integration
+import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
+import "dotenv/config";
+import * as puppeteer from 'puppeteer';
+
+type SimilarityMetric = "dot_product" | "cosine" | "euclidean"
+
+const {
+    ASTRA_DB_NAMESPACE,
+    ASTRA_DB_COLLECTION,
+    ASTRA_DB_API_ENDPOINT,
+    ASTRA_DB_APPLICATION_TOKEN
+} = process.env;
+
+// Initialize Ollama embeddings
+const ollama = new OllamaEmbeddings({
+    model: "mxbai-embed-large", // Specify your local embedding model
+    baseUrl: "http://localhost:11434" // Default Ollama server address
+});
+
+const lamData = [
+    "https://lilianweng.github.io/posts/2023-06-23-agent/",
+    "https://lilianweng.github.io/posts/2023-03-15-prompt-engineering/",
+    "https://lilianweng.github.io/posts/2023-10-25-adv-rag/"
+];
+
+const client = new DataAPIClient(ASTRA_DB_APPLICATION_TOKEN);
+const db = client.db(ASTRA_DB_API_ENDPOINT, { namespace: ASTRA_DB_NAMESPACE });
+
+const splitter = new RecursiveCharacterTextSplitter({
+    chunkSize: 512,
+    chunkOverlap: 100
+});
+
+const createCollection = async (similarityMetric: SimilarityMetric = "dot_product") => {
+    const res = await db.createCollection(ASTRA_DB_COLLECTION, {
+        vector: {
+            dimension: 768, // Dimension must match the model's output
+            metric: similarityMetric
+        }
+    });
+    console.log(res);
+};
+
+const loadSampleData = async () => {
+    const collection = await db.collection(ASTRA_DB_COLLECTION);
+    for await (const url of lamData) {
+        const content = await scrapePage(url);
+        const chunks = await splitter.splitText(content);
+        for await (const chunk of chunks) {
+            const vector = await ollama.embedQuery(chunk); // Call the embedQuery method
+
+            const res = await collection.insertOne({
+                $vector: vector,
+                text: chunk
+            });
+            console.log(res);
+        }
+    }
+};
+
+const scrapePage = async (url: string) => {
+    const loader = new PuppeteerWebBaseLoader(url, {
+        launchOption: {
+            headless: true
+        },
+        gotoOption: {
+            waitUntil: "domcontentloaded" // Changed to avoid issues
+        },
+        evaluate: async (page, browser) => {
+            const result = await page.evaluate(() => document.body.innerText); // Used innerText to get clean text
+            await browser.close();
+            return result;
+        }
+    });
+    return (await loader.scrape())?.replace(/<[^>]*>?/gm, '');
+};
+
+createCollection().then(() => loadSampleData());
+
+
+
+ollama serve
